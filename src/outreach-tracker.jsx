@@ -287,15 +287,40 @@ function getStatus(c) {
   return { stage: `Invited ${fmt(c.invitedDate)}`, action: null, bucket: "waiting", color: "#64748B" };
 }
 
+// coarse stage classification for the Connections tab's stage filter —
+// same precedence as getStatus, but a stable key instead of a display string
+function getConnectionStage(c) {
+  if (c.closed) return "closed";
+  if (c.chatDoneDate) return "chat-done";
+  if (c.chatScheduledDate) return "chat-scheduled";
+  if (c.respondedDate) return "responded";
+  if ((c.followUps || []).length > 0) return "following-up";
+  return "accepted";
+}
+
+const STAGE_FILTERS = [
+  ["All", "All stages"],
+  ["accepted", "Accepted"],
+  ["following-up", "Following up"],
+  ["responded", "Responded"],
+  ["chat-scheduled", "Chat scheduled"],
+  ["chat-done", "Chat done"],
+  ["closed", "Closed"],
+];
+
 // ---------- main component ----------
 export default function OutreachTracker() {
   const [contacts, setContacts] = useState([]);
   const [loaded, setLoaded] = useState(false);
   const [tab, setTab] = useState("todo");
   const [showAdd, setShowAdd] = useState(false);
-  const [search, setSearch] = useState("");
-  const [typeFilter, setTypeFilter] = useState("All");
   const [expanded, setExpanded] = useState(null);
+  const [connSearch, setConnSearch] = useState("");
+  const [connTypeFilter, setConnTypeFilter] = useState("All");
+  const [connStageFilter, setConnStageFilter] = useState("All");
+  const [inviteSearch, setInviteSearch] = useState("");
+  const [inviteTypeFilter, setInviteTypeFilter] = useState("All");
+  const [inviteStaleOnly, setInviteStaleOnly] = useState(false);
   const [scriptUrl, setScriptUrlState] = useState(() => store.getScriptUrl());
   const [showSettings, setShowSettings] = useState(false);
   const [syncStatus, setSyncStatus] = useState(scriptUrl ? "syncing" : "local"); // "synced" | "syncing" | "offline" | "local"
@@ -440,12 +465,33 @@ export default function OutreachTracker() {
 
   const pct = (a, b) => (b ? Math.round((a / b) * 100) : 0);
 
-  const filtered = contacts.filter((c) => {
-    const q = search.toLowerCase();
-    const matchQ = !q || c.name.toLowerCase().includes(q) || (c.company || "").toLowerCase().includes(q);
-    const matchT = typeFilter === "All" || c.type === typeFilter;
-    return matchQ && matchT;
-  });
+  // Connections vs Invites is purely derived from acceptedDate — no stored
+  // list membership, so promoting someone moves them automatically.
+  const connections = useMemo(() => contacts.filter((c) => c.acceptedDate), [contacts]);
+  const invites = useMemo(() => contacts.filter((c) => !c.acceptedDate), [contacts]);
+
+  const filteredConnections = useMemo(() => {
+    const q = connSearch.toLowerCase();
+    return connections.filter((c) => {
+      const matchQ = !q || c.name.toLowerCase().includes(q) || (c.company || "").toLowerCase().includes(q);
+      const matchT = connTypeFilter === "All" || c.type === connTypeFilter;
+      const matchS = connStageFilter === "All" || getConnectionStage(c) === connStageFilter;
+      return matchQ && matchT && matchS;
+    });
+  }, [connections, connSearch, connTypeFilter, connStageFilter]);
+
+  const filteredInvites = useMemo(() => {
+    const q = inviteSearch.toLowerCase();
+    return invites
+      .filter((c) => {
+        const matchQ = !q || c.name.toLowerCase().includes(q) || (c.company || "").toLowerCase().includes(q);
+        const matchT = inviteTypeFilter === "All" || c.type === inviteTypeFilter;
+        const matchStale = !inviteStaleOnly || daysSince(c.invitedDate) > 14;
+        return matchQ && matchT && matchStale;
+      })
+      .slice()
+      .sort((a, b) => (b.invitedDate || "").localeCompare(a.invitedDate || ""));
+  }, [invites, inviteSearch, inviteTypeFilter, inviteStaleOnly]);
 
   if (!loaded)
     return <div style={{ fontFamily: "system-ui", padding: 40, color: "#64748B" }}>Loading your pipeline…</div>;
@@ -505,7 +551,8 @@ export default function OutreachTracker() {
       <nav style={S.tabs}>
         {[
           ["todo", `To-do${todoCount ? ` · ${todoCount}` : ""}`],
-          ["all", `People · ${contacts.length}`],
+          ["connections", `Connections · ${connections.length}`],
+          ["invites", `Invites · ${invites.length}`],
           ["stats", "Stats"],
         ].map(([k, label]) => (
           <button key={k} onClick={() => setTab(k)}
@@ -532,18 +579,44 @@ export default function OutreachTracker() {
         </div>
       )}
 
-      {/* ---------- ALL PEOPLE ---------- */}
-      {tab === "all" && (
+      {/* ---------- CONNECTIONS ---------- */}
+      {tab === "connections" && (
         <div>
           <div style={S.filterRow}>
-            <input style={S.search} placeholder="Search name or company…" value={search} onChange={(e) => setSearch(e.target.value)} />
-            <select style={S.select} value={typeFilter} onChange={(e) => setTypeFilter(e.target.value)}>
+            <input style={S.search} placeholder="Search name or company…" value={connSearch} onChange={(e) => setConnSearch(e.target.value)} />
+            <select style={S.select} value={connTypeFilter} onChange={(e) => setConnTypeFilter(e.target.value)}>
               <option>All</option>
               {TYPES.map((t) => <option key={t}>{t}</option>)}
             </select>
           </div>
-          {filtered.length === 0 && <div style={S.empty}>No one here yet. Tap "+ Add person" to log your first invite.</div>}
-          {filtered.map((c) => (
+          <div style={S.filterRow}>
+            <select style={{ ...S.select, flex: 1 }} value={connStageFilter} onChange={(e) => setConnStageFilter(e.target.value)}>
+              {STAGE_FILTERS.map(([v, label]) => <option key={v} value={v}>{label}</option>)}
+            </select>
+          </div>
+          {filteredConnections.length === 0 && <div style={S.empty}>No connections match yet. They'll show up here once someone accepts your invite.</div>}
+          {filteredConnections.map((c) => (
+            <Card key={c.id} c={c} act={act} onUpdate={update} onExpand={setExpanded} expanded={expanded} onRemove={removeContact} />
+          ))}
+        </div>
+      )}
+
+      {/* ---------- INVITES ---------- */}
+      {tab === "invites" && (
+        <div>
+          <div style={S.filterRow}>
+            <input style={S.search} placeholder="Search name or company…" value={inviteSearch} onChange={(e) => setInviteSearch(e.target.value)} />
+            <select style={S.select} value={inviteTypeFilter} onChange={(e) => setInviteTypeFilter(e.target.value)}>
+              <option>All</option>
+              {TYPES.map((t) => <option key={t}>{t}</option>)}
+            </select>
+          </div>
+          <label style={{ ...S.check, marginBottom: 4 }}>
+            <input type="checkbox" checked={inviteStaleOnly} onChange={(e) => setInviteStaleOnly(e.target.checked)} />
+            Older than 2 weeks only
+          </label>
+          {filteredInvites.length === 0 && <div style={S.empty}>No pending invites match. Tap "+ Add person" or import a CSV to log some.</div>}
+          {filteredInvites.map((c) => (
             <Card key={c.id} c={c} act={act} onUpdate={update} onExpand={setExpanded} expanded={expanded} onRemove={removeContact} />
           ))}
         </div>
@@ -720,7 +793,7 @@ function Card({ c, act, onUpdate, onExpand, expanded, onRemove }) {
 
       {open && (
         <div style={S.cardBody}>
-          {!c.acceptedDate && !c.closed && (
+          {!c.acceptedDate && (
             <button style={S.miniBtn} onClick={() => onUpdate(c.id, { acceptedDate: todayISO() })}>✓ They accepted</button>
           )}
           {c.acceptedDate && !c.respondedDate && !c.closed && (
