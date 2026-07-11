@@ -112,40 +112,130 @@ function parseCSV(text) {
   return rows;
 }
 
-// parses LinkedIn's Connections.csv export (skips its preamble notes,
-// finds the header row, dedupes against existing contacts by name+company)
+// detects which LinkedIn export a CSV is, by its header row, and dispatches
+// to the matching importer. Connections.csv has a "First Name" column;
+// Invitations.csv (from the full data archive) has "Direction" + "Sent At".
 function importLinkedInCSV(text, existing) {
   const rows = parseCSV(text);
-  const hIdx = rows.findIndex((r) => r.some((c) => c.trim().toLowerCase() === "first name"));
-  if (hIdx === -1)
-    return { added: [], skipped: 0, error: "Couldn't find a 'First Name' header — is this LinkedIn's Connections.csv export?" };
+
+  const connIdx = rows.findIndex((r) => r.some((c) => c.trim().toLowerCase() === "first name"));
+  if (connIdx !== -1) return importConnectionsCSV(rows, connIdx, existing);
+
+  const invIdx = rows.findIndex((r) => {
+    const lower = r.map((c) => c.trim().toLowerCase());
+    return lower.includes("direction") && lower.includes("sent at");
+  });
+  if (invIdx !== -1) return importInvitationsCSV(rows, invIdx, existing);
+
+  return {
+    added: [], skipped: 0,
+    error: "Couldn't recognize this file — is it LinkedIn's Connections.csv or Invitations.csv export?",
+  };
+}
+
+// parses LinkedIn's Connections.csv export (skips its preamble notes,
+// dedupes against existing contacts by name+company). If a row matches an
+// existing contact by name who hasn't accepted yet (e.g. imported earlier
+// from Invitations.csv as pending), upgrades them to accepted instead of
+// adding a duplicate.
+function importConnectionsCSV(rows, hIdx, existing) {
   const header = rows[hIdx].map((h) => h.trim().toLowerCase());
   const col = (n) => header.indexOf(n);
   const iF = col("first name"), iL = col("last name"), iC = col("company"), iP = col("position"), iD = col("connected on");
-  const seen = new Set(existing.map((c) => (c.name + "|" + (c.company || "")).toLowerCase()));
+
+  const seenKeys = new Set(existing.map((c) => (c.name + "|" + (c.company || "")).toLowerCase()));
+  const pendingByName = new Map();
+  existing.forEach((c) => {
+    if (!c.acceptedDate) {
+      const key = c.name.toLowerCase();
+      if (!pendingByName.has(key)) pendingByName.set(key, c);
+    }
+  });
+
   const added = [];
+  const updated = [];
   let skipped = 0;
+
   for (const r of rows.slice(hIdx + 1)) {
     const name = [(r[iF] || "").trim(), (r[iL] || "").trim()].filter(Boolean).join(" ");
     if (!name) continue;
     const company = iC >= 0 ? (r[iC] || "").trim() : "";
+    const role = iP >= 0 ? (r[iP] || "").trim() : "";
     const key = (name + "|" + company).toLowerCase();
-    if (seen.has(key)) { skipped++; continue; }
-    seen.add(key);
+    if (seenKeys.has(key)) { skipped++; continue; }
+
     let date = todayISO();
     if (iD >= 0 && r[iD]) {
       const d = new Date(r[iD]);
       if (!isNaN(d)) date = d.toISOString().slice(0, 10);
     }
+
+    const pending = pendingByName.get(name.toLowerCase());
+    if (pending) {
+      updated.push({ id: pending.id, patch: { acceptedDate: date, company: pending.company || company, role: pending.role || role } });
+      pendingByName.delete(name.toLowerCase());
+      seenKeys.add(key);
+      continue;
+    }
+
+    seenKeys.add(key);
     added.push({
-      id: uid(), name, company,
-      role: iP >= 0 ? (r[iP] || "").trim() : "",
+      id: uid(), name, company, role,
       type: "Other", notes: "", invitedDate: date,
       acceptedDate: date, // they're in Connections.csv, so they accepted
       followUps: [], imported: true,
     });
   }
-  return { added, skipped };
+  return { kind: "connections", added, updated, skipped };
+}
+
+// parses LinkedIn's Invitations.csv export (from the full data archive).
+// Only OUTGOING invites become contacts — they're pending (no acceptedDate)
+// until a later Connections.csv import (or manual action) confirms them.
+function importInvitationsCSV(rows, hIdx, existing) {
+  const header = rows[hIdx].map((h) => h.trim().toLowerCase());
+  const col = (n) => header.indexOf(n);
+  const iTo = col("to"), iDir = col("direction"), iSent = col("sent at"), iMsg = col("message");
+
+  const seen = new Set(existing.map((c) => c.name.toLowerCase()));
+  const added = [];
+  let skipped = 0;
+
+  for (const r of rows.slice(hIdx + 1)) {
+    const direction = (iDir >= 0 ? r[iDir] : "").trim().toUpperCase();
+    if (direction !== "OUTGOING") { skipped++; continue; }
+    const name = (iTo >= 0 ? r[iTo] : "").trim();
+    if (!name) continue;
+    const key = name.toLowerCase();
+    if (seen.has(key)) { skipped++; continue; } // never downgrade an existing (e.g. already-accepted) contact to pending
+    seen.add(key);
+
+    let date = todayISO();
+    if (iSent >= 0 && r[iSent]) {
+      const d = new Date(r[iSent]);
+      if (!isNaN(d)) date = d.toISOString().slice(0, 10);
+    }
+
+    added.push({
+      id: uid(), name, company: "", role: "", type: "Other",
+      notes: iMsg >= 0 ? (r[iMsg] || "").trim() : "",
+      invitedDate: date, acceptedDate: null,
+      followUps: [], imported: true,
+    });
+  }
+  return { kind: "invitations", added, skipped };
+}
+
+function buildImportMessage(res) {
+  if (res.kind === "connections") {
+    const parts = [`Imported ${res.added.length} new connection${res.added.length === 1 ? "" : "s"} from Connections.csv`];
+    if (res.updated.length) parts.push(`upgraded ${res.updated.length} pending invite${res.updated.length === 1 ? "" : "s"} to accepted`);
+    if (res.skipped) parts.push(`skipped ${res.skipped} already tracked`);
+    return parts.join(", ") + `. New imports come in as "Accepted" with type "Other" — tap a card to reclassify (Recruiter, UB Alum…).`;
+  }
+  const parts = [`Imported ${res.added.length} pending invite${res.added.length === 1 ? "" : "s"} from Invitations.csv`];
+  if (res.skipped) parts.push(`skipped ${res.skipped} (already tracked or not outgoing)`);
+  return parts.join(", ") + `. They come in as pending, type "Other" — tap "They accepted" once they connect.`;
 }
 
 // derive stage + next action from a contact's data
@@ -260,12 +350,18 @@ export default function OutreachTracker() {
     const text = await file.text();
     const res = importLinkedInCSV(text, contacts);
     if (res.error) { setImportMsg(res.error); return; }
-    if (res.added.length) persist([...res.added, ...contacts]);
-    setImportMsg(
-      `Imported ${res.added.length} new connection${res.added.length === 1 ? "" : "s"}` +
-      (res.skipped ? `, skipped ${res.skipped} already tracked` : "") +
-      `. They come in as "Accepted" with type "Other" — tap a card to reclassify (Recruiter, UB Alum…).`
-    );
+
+    let next = contacts;
+    if (res.updated && res.updated.length) {
+      next = next.map((c) => {
+        const u = res.updated.find((x) => x.id === c.id);
+        return u ? { ...c, ...u.patch } : c;
+      });
+    }
+    if (res.added.length) next = [...res.added, ...next];
+    if (next !== contacts) persist(next);
+
+    setImportMsg(buildImportMessage(res));
   };
 
   // one-tap actions
