@@ -16,6 +16,8 @@ const TYPE_COLORS = {
 
 const STORAGE_KEY = "outreach-contacts-v1";
 const SCRIPT_URL_KEY = "outreach-script-url";
+const CUTOFF_KEY = "outreach-csv-cutoff";
+const DEFAULT_CUTOFF = "2026-06-15";
 const PUSH_DEBOUNCE_MS = 900;
 
 // ---------- helpers ----------
@@ -31,6 +33,8 @@ const fmt = (iso) => {
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 };
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+const getCutoffDate = () => (typeof window !== "undefined" && localStorage.getItem(CUTOFF_KEY)) || DEFAULT_CUTOFF;
+const setCutoffDate = (d) => { if (typeof window !== "undefined") localStorage.setItem(CUTOFF_KEY, d); };
 
 // storage adapter: three backends, checked in priority order —
 // 1. a Google Apps Script web app URL (Google Sheets sync), if configured
@@ -115,17 +119,17 @@ function parseCSV(text) {
 // detects which LinkedIn export a CSV is, by its header row, and dispatches
 // to the matching importer. Connections.csv has a "First Name" column;
 // Invitations.csv (from the full data archive) has "Direction" + "Sent At".
-function importLinkedInCSV(text, existing) {
+function importLinkedInCSV(text, existing, cutoff) {
   const rows = parseCSV(text);
 
   const connIdx = rows.findIndex((r) => r.some((c) => c.trim().toLowerCase() === "first name"));
-  if (connIdx !== -1) return importConnectionsCSV(rows, connIdx, existing);
+  if (connIdx !== -1) return importConnectionsCSV(rows, connIdx, existing, cutoff);
 
   const invIdx = rows.findIndex((r) => {
     const lower = r.map((c) => c.trim().toLowerCase());
     return lower.includes("direction") && lower.includes("sent at");
   });
-  if (invIdx !== -1) return importInvitationsCSV(rows, invIdx, existing);
+  if (invIdx !== -1) return importInvitationsCSV(rows, invIdx, existing, cutoff);
 
   return {
     added: [], skipped: 0,
@@ -138,7 +142,7 @@ function importLinkedInCSV(text, existing) {
 // existing contact by name who hasn't accepted yet (e.g. imported earlier
 // from Invitations.csv as pending), upgrades them to accepted instead of
 // adding a duplicate.
-function importConnectionsCSV(rows, hIdx, existing) {
+function importConnectionsCSV(rows, hIdx, existing, cutoff) {
   const header = rows[hIdx].map((h) => h.trim().toLowerCase());
   const col = (n) => header.indexOf(n);
   const iF = col("first name"), iL = col("last name"), iC = col("company"), iP = col("position"), iD = col("connected on");
@@ -155,6 +159,7 @@ function importConnectionsCSV(rows, hIdx, existing) {
   const added = [];
   const updated = [];
   let skipped = 0;
+  let skippedCutoff = 0;
 
   for (const r of rows.slice(hIdx + 1)) {
     const name = [(r[iF] || "").trim(), (r[iL] || "").trim()].filter(Boolean).join(" ");
@@ -165,10 +170,14 @@ function importConnectionsCSV(rows, hIdx, existing) {
     if (seenKeys.has(key)) { skipped++; continue; }
 
     let date = todayISO();
+    let dateParsed = false;
     if (iD >= 0 && r[iD]) {
       const d = new Date(r[iD]);
-      if (!isNaN(d)) date = d.toISOString().slice(0, 10);
+      if (!isNaN(d)) { date = d.toISOString().slice(0, 10); dateParsed = true; }
     }
+    // rows with a missing/unparseable date always import — the cutoff only
+    // applies once we actually know the date
+    if (cutoff && dateParsed && date < cutoff) { skippedCutoff++; continue; }
 
     const pending = pendingByName.get(name.toLowerCase());
     if (pending) {
@@ -186,13 +195,13 @@ function importConnectionsCSV(rows, hIdx, existing) {
       followUps: [], imported: true,
     });
   }
-  return { kind: "connections", added, updated, skipped };
+  return { kind: "connections", added, updated, skipped, skippedCutoff };
 }
 
 // parses LinkedIn's Invitations.csv export (from the full data archive).
 // Only OUTGOING invites become contacts — they're pending (no acceptedDate)
 // until a later Connections.csv import (or manual action) confirms them.
-function importInvitationsCSV(rows, hIdx, existing) {
+function importInvitationsCSV(rows, hIdx, existing, cutoff) {
   const header = rows[hIdx].map((h) => h.trim().toLowerCase());
   const col = (n) => header.indexOf(n);
   const iTo = col("to"), iDir = col("direction"), iSent = col("sent at"), iMsg = col("message");
@@ -200,6 +209,7 @@ function importInvitationsCSV(rows, hIdx, existing) {
   const seen = new Set(existing.map((c) => c.name.toLowerCase()));
   const added = [];
   let skipped = 0;
+  let skippedCutoff = 0;
 
   for (const r of rows.slice(hIdx + 1)) {
     const direction = (iDir >= 0 ? r[iDir] : "").trim().toUpperCase();
@@ -211,10 +221,14 @@ function importInvitationsCSV(rows, hIdx, existing) {
     seen.add(key);
 
     let date = todayISO();
+    let dateParsed = false;
     if (iSent >= 0 && r[iSent]) {
       const d = new Date(r[iSent]);
-      if (!isNaN(d)) date = d.toISOString().slice(0, 10);
+      if (!isNaN(d)) { date = d.toISOString().slice(0, 10); dateParsed = true; }
     }
+    // rows with a missing/unparseable date always import — the cutoff only
+    // applies once we actually know the date
+    if (cutoff && dateParsed && date < cutoff) { skippedCutoff++; continue; }
 
     added.push({
       id: uid(), name, company: "", role: "", type: "Other",
@@ -223,18 +237,20 @@ function importInvitationsCSV(rows, hIdx, existing) {
       followUps: [], imported: true,
     });
   }
-  return { kind: "invitations", added, skipped };
+  return { kind: "invitations", added, skipped, skippedCutoff };
 }
 
 function buildImportMessage(res) {
   if (res.kind === "connections") {
     const parts = [`Imported ${res.added.length} new connection${res.added.length === 1 ? "" : "s"} from Connections.csv`];
     if (res.updated.length) parts.push(`upgraded ${res.updated.length} pending invite${res.updated.length === 1 ? "" : "s"} to accepted`);
-    if (res.skipped) parts.push(`skipped ${res.skipped} already tracked`);
+    if (res.skipped) parts.push(`${res.skipped} skipped (already tracked)`);
+    if (res.skippedCutoff) parts.push(`${res.skippedCutoff} skipped (before cutoff)`);
     return parts.join(", ") + `. New imports come in as "Accepted" with type "Other" — tap a card to reclassify (Recruiter, UB Alum…).`;
   }
   const parts = [`Imported ${res.added.length} pending invite${res.added.length === 1 ? "" : "s"} from Invitations.csv`];
-  if (res.skipped) parts.push(`skipped ${res.skipped} (already tracked or not outgoing)`);
+  if (res.skipped) parts.push(`${res.skipped} skipped (already tracked or not outgoing)`);
+  if (res.skippedCutoff) parts.push(`${res.skippedCutoff} skipped (before cutoff)`);
   return parts.join(", ") + `. They come in as pending, type "Other" — tap "They accepted" once they connect.`;
 }
 
@@ -334,21 +350,37 @@ export default function OutreachTracker() {
 
   const removeContact = (id) => persist(contacts.filter((c) => c.id !== id));
 
+  const bulkDeleteOld = (ids) => persist(contacts.filter((c) => !ids.has(c.id)));
+
   const saveScriptUrl = (url) => {
     store.setScriptUrl(url);
     setScriptUrlState(url);
     setShowSettings(false);
   };
 
-  // CSV import
+  // CSV import — file selection just queues the file; the cutoff dialog
+  // gates the actual parse/import
   const fileRef = useRef(null);
   const [importMsg, setImportMsg] = useState(null);
-  const handleFile = async (e) => {
+  const [pendingCsvFile, setPendingCsvFile] = useState(null);
+  const [cutoffDate, setCutoffDateState] = useState(() => getCutoffDate());
+
+  const handleFile = (e) => {
     const file = e.target.files && e.target.files[0];
     e.target.value = "";
     if (!file) return;
+    setPendingCsvFile(file);
+  };
+
+  const runImport = async (cutoff) => {
+    const file = pendingCsvFile;
+    setPendingCsvFile(null);
+    if (!file) return;
+    setCutoffDateState(cutoff);
+    setCutoffDate(cutoff);
+
     const text = await file.text();
-    const res = importLinkedInCSV(text, contacts);
+    const res = importLinkedInCSV(text, contacts, cutoff);
     if (res.error) { setImportMsg(res.error); return; }
 
     let next = contacts;
@@ -445,7 +477,21 @@ export default function OutreachTracker() {
       </header>
 
       {showSettings && (
-        <SyncSettings scriptUrl={scriptUrl} onSave={saveScriptUrl} onClose={() => setShowSettings(false)} />
+        <SettingsPanel
+          scriptUrl={scriptUrl}
+          onSaveScriptUrl={saveScriptUrl}
+          contacts={contacts}
+          onBulkDelete={bulkDeleteOld}
+          onClose={() => setShowSettings(false)}
+        />
+      )}
+
+      {pendingCsvFile && (
+        <CutoffDialog
+          initialDate={cutoffDate}
+          onImport={runImport}
+          onCancel={() => setPendingCsvFile(null)}
+        />
       )}
 
       {importMsg && (
@@ -551,7 +597,7 @@ function SyncBadge({ status }) {
   );
 }
 
-function SyncSettings({ scriptUrl, onSave, onClose }) {
+function SettingsPanel({ scriptUrl, onSaveScriptUrl, contacts, onBulkDelete, onClose }) {
   const [value, setValue] = useState(scriptUrl || "");
   return (
     <div style={S.form}>
@@ -566,10 +612,72 @@ function SyncSettings({ scriptUrl, onSave, onClose }) {
         value={value}
         onChange={(e) => setValue(e.target.value.trim())}
       />
-      <div style={{ display: "flex", gap: 8, marginTop: 4, flexWrap: "wrap" }}>
-        <button style={S.addBtn} onClick={() => onSave(value)}>Save</button>
-        {scriptUrl && <button style={S.ghostBtn} onClick={() => onSave("")}>Disconnect</button>}
-        <button style={S.ghostBtn} onClick={onClose}>Close</button>
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+        <button style={S.addBtn} onClick={() => onSaveScriptUrl(value)}>Save</button>
+        {scriptUrl && <button style={S.ghostBtn} onClick={() => onSaveScriptUrl("")}>Disconnect</button>}
+      </div>
+
+      <BulkDeleteSection contacts={contacts} onDelete={onBulkDelete} />
+
+      <button style={S.ghostBtn} onClick={onClose}>Close</button>
+    </div>
+  );
+}
+
+// a contact counts as "no activity logged" if nothing has happened past the
+// initial invite — used to guard bulk delete from ever touching a live thread
+const hasNoActivity = (c) =>
+  (c.followUps || []).length === 0 &&
+  !(c.notes && c.notes.trim()) &&
+  !c.respondedDate && !c.chatScheduledDate && !c.chatDoneDate && !c.closed;
+
+function BulkDeleteSection({ contacts, onDelete }) {
+  const [date, setDate] = useState(todayISO());
+  const [confirming, setConfirming] = useState(false);
+
+  const matches = () => contacts.filter((c) => c.invitedDate && c.invitedDate < date && hasNoActivity(c));
+
+  const handleConfirm = () => {
+    onDelete(new Set(matches().map((c) => c.id)));
+    setConfirming(false);
+  };
+
+  return (
+    <div style={{ borderTop: "1px solid #EEF1F6", paddingTop: 12, display: "flex", flexDirection: "column", gap: 9 }}>
+      <div style={S.formTitle}>Bulk delete</div>
+      <p style={{ fontSize: 12.5, color: "#64748B", margin: 0, lineHeight: 1.5 }}>
+        Deletes contacts invited before this date that have no activity logged — no follow-ups,
+        notes, responses, or chats. Anything with activity is never touched.
+      </p>
+      <input style={S.input} type="date" value={date} onChange={(e) => { setDate(e.target.value); setConfirming(false); }} />
+      {!confirming ? (
+        <button style={{ ...S.ghostBtn, color: "#DC2626", borderColor: "#DC2626" }} disabled={!date} onClick={() => setConfirming(true)}>
+          Delete old contacts
+        </button>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, color: "#DC2626" }}>
+            Delete {matches().length} contact{matches().length === 1 ? "" : "s"} from before {date}?
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button style={{ ...S.addBtn, background: "#DC2626" }} onClick={handleConfirm}>Confirm</button>
+            <button style={S.ghostBtn} onClick={() => setConfirming(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CutoffDialog({ initialDate, onImport, onCancel }) {
+  const [date, setDate] = useState(initialDate);
+  return (
+    <div style={S.form}>
+      <div style={S.formTitle}>Import people from after this date:</div>
+      <input style={S.input} type="date" value={date} onChange={(e) => setDate(e.target.value)} />
+      <div style={{ display: "flex", gap: 8, marginTop: 4 }}>
+        <button style={{ ...S.addBtn, opacity: date ? 1 : 0.4 }} disabled={!date} onClick={() => onImport(date)}>Import</button>
+        <button style={S.ghostBtn} onClick={onCancel}>Cancel</button>
       </div>
     </div>
   );
