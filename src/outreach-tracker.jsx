@@ -377,6 +377,8 @@ export default function OutreachTracker() {
 
   const bulkDeleteOld = (ids) => persist(contacts.filter((c) => !ids.has(c.id)));
 
+  const deleteAllContacts = () => persist([]);
+
   const saveScriptUrl = (url) => {
     store.setScriptUrl(url);
     setScriptUrlState(url);
@@ -528,6 +530,7 @@ export default function OutreachTracker() {
           onSaveScriptUrl={saveScriptUrl}
           contacts={contacts}
           onBulkDelete={bulkDeleteOld}
+          onDeleteAll={deleteAllContacts}
           onClose={() => setShowSettings(false)}
         />
       )}
@@ -670,7 +673,7 @@ function SyncBadge({ status }) {
   );
 }
 
-function SettingsPanel({ scriptUrl, onSaveScriptUrl, contacts, onBulkDelete, onClose }) {
+function SettingsPanel({ scriptUrl, onSaveScriptUrl, contacts, onBulkDelete, onDeleteAll, onClose }) {
   const [value, setValue] = useState(scriptUrl || "");
   return (
     <div style={S.form}>
@@ -690,7 +693,7 @@ function SettingsPanel({ scriptUrl, onSaveScriptUrl, contacts, onBulkDelete, onC
         {scriptUrl && <button style={S.ghostBtn} onClick={() => onSaveScriptUrl("")}>Disconnect</button>}
       </div>
 
-      <BulkDeleteSection contacts={contacts} onDelete={onBulkDelete} />
+      <BulkDeleteSection contacts={contacts} onDelete={onBulkDelete} onDeleteAll={onDeleteAll} />
 
       <button style={S.ghostBtn} onClick={onClose}>Close</button>
     </div>
@@ -704,7 +707,7 @@ const hasNoActivity = (c) =>
   !(c.notes && c.notes.trim()) &&
   !c.respondedDate && !c.chatScheduledDate && !c.chatDoneDate && !c.closed;
 
-function BulkDeleteSection({ contacts, onDelete }) {
+function BulkDeleteSection({ contacts, onDelete, onDeleteAll }) {
   const [date, setDate] = useState(todayISO());
   const [confirming, setConfirming] = useState(false);
 
@@ -735,6 +738,50 @@ function BulkDeleteSection({ contacts, onDelete }) {
           <div style={{ display: "flex", gap: 8 }}>
             <button style={{ ...S.addBtn, background: "#DC2626" }} onClick={handleConfirm}>Confirm</button>
             <button style={S.ghostBtn} onClick={() => setConfirming(false)}>Cancel</button>
+          </div>
+        </div>
+      )}
+
+      <DeleteAllSection totalCount={contacts.length} onDeleteAll={onDeleteAll} />
+    </div>
+  );
+}
+
+function DeleteAllSection({ totalCount, onDeleteAll }) {
+  const [confirming, setConfirming] = useState(false);
+  const [typed, setTyped] = useState("");
+
+  const cancel = () => { setConfirming(false); setTyped(""); };
+  const handleConfirm = () => { onDeleteAll(); cancel(); };
+
+  return (
+    <div style={{ borderTop: "1px dashed #E2E8F0", marginTop: 4, paddingTop: 12, display: "flex", flexDirection: "column", gap: 9 }}>
+      <div style={{ fontSize: 13.5, fontWeight: 700, color: "#DC2626" }}>Full reset</div>
+      <p style={{ fontSize: 12.5, color: "#64748B", margin: 0, lineHeight: 1.5 }}>
+        Deletes every contact, regardless of date or activity. This cannot be undone.
+      </p>
+      {!confirming ? (
+        <button style={{ ...S.addBtn, background: "#DC2626", opacity: totalCount ? 1 : 0.4 }} disabled={!totalCount} onClick={() => setConfirming(true)}>
+          Delete ALL contacts
+        </button>
+      ) : (
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ fontSize: 13.5, fontWeight: 600, color: "#DC2626" }}>
+            Delete all {totalCount} contact{totalCount === 1 ? "" : "s"}? This cannot be undone.
+          </div>
+          <input
+            style={S.input}
+            placeholder="Type DELETE to confirm"
+            value={typed}
+            onChange={(e) => setTyped(e.target.value)}
+          />
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              style={{ ...S.addBtn, background: "#DC2626", opacity: typed === "DELETE" ? 1 : 0.4 }}
+              disabled={typed !== "DELETE"}
+              onClick={handleConfirm}
+            >Confirm</button>
+            <button style={S.ghostBtn} onClick={cancel}>Cancel</button>
           </div>
         </div>
       )}
